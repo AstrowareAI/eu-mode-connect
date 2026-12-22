@@ -13,6 +13,7 @@ Standard library only. Nothing is written to disk; the log carries stages, decis
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import logging
 import os
@@ -22,6 +23,8 @@ import urllib.error
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+UPSTREAM_FAILED = (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException)
 
 from .client import EuMode
 from .guard import Finished, Guard, MaskMemory, Prepared, Settings, Stop, _map_strings, _with_text, put_back, text_of
@@ -292,7 +295,7 @@ class Handler(BaseHTTPRequestHandler):
         base = self.proxy.upstream_for(self.path, self.headers)
         try:
             status, hdrs, data = self._upstream(method, base + _strip_v1(self.path), body)
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
+        except UPSTREAM_FAILED as e:
             return self._json(502, {"error": {"message": f"model provider did not answer ({type(e).__name__})", "type": "eu_mode_local"}})
         keep = {k: v for k, v in hdrs.items() if k.lower() not in HOP | {"content-type", "content-encoding", "date", "server"}}
         self._send(status, data, _ctype(hdrs), keep)
@@ -320,8 +323,8 @@ class Handler(BaseHTTPRequestHandler):
     def _chat(self):
         raw, body = self._json_body()
         messages = body.get("messages")
-        if not isinstance(messages, list):
-            return self._passthrough_body(raw)
+        if not isinstance(messages, list) or not messages:
+            raise ValueError("`messages` must be a non-empty list; nothing was sent to the model")
         streamed = bool(body.get("stream"))
         include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
         g = self.proxy.guard
@@ -333,11 +336,14 @@ class Handler(BaseHTTPRequestHandler):
         out.pop("stream_options", None)
         try:
             status, hdrs, data = self._upstream("POST", self.proxy.openai + _strip_v1(self.path), json.dumps(out).encode())
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
+        except UPSTREAM_FAILED as e:
             return self._json(502, {"error": {"message": f"model provider did not answer ({type(e).__name__})", "type": "eu_mode_local"}})
         if status != 200:
             return self._send(status, data, _ctype(hdrs))
-        resp = json.loads(data)
+        try:
+            resp = json.loads(data)
+        except ValueError:
+            return self._json(502, {"error": {"message": "the model provider's answer was not JSON; nothing was passed on", "type": "eu_mode_local"}})
         answers = list(prep.answers)
         stops = []
         for ch in resp.get("choices") or []:
@@ -350,10 +356,6 @@ class Handler(BaseHTTPRequestHandler):
         log.info("chat %s%s", _summary(answers), "".join(f" | stopped at {s.stage} ({s.decision} {','.join(s.checks)})" for s in stops))
         self._reply_openai(resp, streamed, include_usage, prep, stops[0] if stops else None, answers)
 
-    def _passthrough_body(self, raw: bytes):
-        status, hdrs, data = self._upstream("POST", self.proxy.upstream_for(self.path, self.headers) + _strip_v1(self.path), raw)
-        self._send(status, data, _ctype(hdrs))
-
     def _reply_openai(self, resp: dict, streamed: bool, include_usage: bool, prep: Prepared, stop: Stop | None, answers: list | None = None):
         extra = _headers(answers if answers is not None else prep.answers, stop or prep.stop)
         if streamed:
@@ -364,8 +366,8 @@ class Handler(BaseHTTPRequestHandler):
     def _messages(self):
         raw, body = self._json_body()
         messages = body.get("messages")
-        if not isinstance(messages, list):
-            return self._passthrough_body(raw)
+        if not isinstance(messages, list) or not messages:
+            raise ValueError("`messages` must be a non-empty list; nothing was sent to the model")
         streamed = bool(body.get("stream"))
         g = self.proxy.guard
         oa, refs = anthropic_to_openai(messages)
@@ -376,11 +378,14 @@ class Handler(BaseHTTPRequestHandler):
         out = {**body, "messages": apply_to_anthropic(messages, oa, refs, prep.messages), "stream": False}
         try:
             status, hdrs, data = self._upstream("POST", self.proxy.anthropic + _strip_v1(self.path), json.dumps(out).encode())
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
+        except UPSTREAM_FAILED as e:
             return self._json(502, {"type": "error", "error": {"type": "api_error", "message": f"model provider did not answer ({type(e).__name__})"}})
         if status != 200:
             return self._send(status, data, _ctype(hdrs))
-        resp = json.loads(data)
+        try:
+            resp = json.loads(data)
+        except ValueError:
+            return self._json(502, {"type": "error", "error": {"type": "api_error", "message": "the model provider's answer was not JSON; nothing was passed on"}})
         fin: Finished = g.finish(prep, anthropic_answer_as_openai(resp))
         answers = list(prep.answers) + fin.answers
         if fin.stop:

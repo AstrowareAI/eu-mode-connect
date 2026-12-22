@@ -41,7 +41,7 @@ Your agent keeps sending its own model key. The proxy passes it to your model pr
 | When | Check | If it finds something |
 |---|---|---|
 | A person's message goes in | AI Act, input guard, personal data, your Custom Policies | personal data is replaced with placeholders such as `[PERSON_1]` before your model reads it |
-| A tool returns a result | input guard (instructions hidden in the result), personal data | the result is masked the same way |
+| A tool returns a result | input guard (instructions hidden in the result); personal data when the key masks tool results (off by default, set in the console) | the step is stopped, or the result is masked the same way |
 | The model asks to run a tool | Auto Mode | the call is stopped before your agent runs it |
 | The model answers | AI Act, output guard, your Custom Policies | the answer is replaced by a short notice |
 
@@ -81,6 +81,7 @@ Shadow mode, enforce mode and which checks run are set per key in the console. T
 - More than 20 tool calls in one answer are checked 20 at a time. Very long strings inside tool call arguments are shortened for the check only; the call itself goes on as the model wrote it.
 - If the model writes tool call arguments that are not a JSON object, the check still reads them (wrapped as `{"raw": ...}`), and the call goes on to your agent unchanged.
 - Text a person types that looks like a placeholder, such as `[PERSON_1]`, gets an invisible mark on the way to the model and comes back exactly as typed.
+- If EU Mode is busy or your key's rate limit is reached, a check is tried again twice after a short wait before the step is held.
 - Each check is billed on your EU Mode key as usual (input tokens).
 
 ## The core, in your own code

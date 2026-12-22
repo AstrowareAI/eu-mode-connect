@@ -9,6 +9,8 @@ export const DEFAULT_URL = "https://api.astroware.ai/v1";
 export const DEFAULT_MODEL = "eu-mode";
 export type Decision = "allow" | "mask" | "escalate" | "block";
 const DECISIONS: Decision[] = ["allow", "mask", "escalate", "block"];
+const RETRY_STATUS = [429, 502, 503, 504]; // busy or rate-limited: tried again after a short wait
+const RETRY_WAITS_MS = [1000, 3000];
 
 export interface ChatMessage {
   role: string;
@@ -33,7 +35,7 @@ export interface Check {
 
 /** The check did not give an answer: network failure, timeout, or an error status. Never carries message text. */
 export class CheckError extends Error {
-  constructor(message: string, readonly status?: number) {
+  constructor(message: string, readonly status?: number, readonly retryAfterMs?: number) {
     super(message);
     this.name = "CheckError";
   }
@@ -80,6 +82,8 @@ export interface EuModeOptions {
   /** Merged into every check's body, e.g. workflow variables. */
   extra?: Record<string, unknown>;
   fetch?: typeof fetch;
+  /** Waits before each retry of a busy or rate-limited answer. */
+  retryWaitsMs?: number[];
 }
 
 function env(name: string): string | undefined {
@@ -94,6 +98,7 @@ export class EuMode {
   private readonly timeoutMs: number;
   private readonly extra: Record<string, unknown>;
   private readonly doFetch: typeof fetch;
+  private readonly retryWaitsMs: number[];
 
   constructor(opts: EuModeOptions = {}) {
     this.apiKey = opts.apiKey ?? env("EU_MODE_API_KEY") ?? env("HALOGUARD_API_KEY") ?? "";
@@ -103,16 +108,29 @@ export class EuMode {
     this.timeoutMs = opts.timeoutMs ?? 120_000;
     this.extra = { ...(opts.extra ?? {}) };
     this.doFetch = opts.fetch ?? fetch;
+    this.retryWaitsMs = opts.retryWaitsMs ?? RETRY_WAITS_MS;
   }
 
   async check(messages: ChatMessage[]): Promise<Answer> {
-    const body = { ...this.extra, model: this.model, messages, stream: false };
+    const body = JSON.stringify({ ...this.extra, model: this.model, messages, stream: false });
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.once(body);
+      } catch (e) {
+        if (!(e instanceof CheckError) || !RETRY_STATUS.includes(e.status ?? 0) || attempt >= this.retryWaitsMs.length) throw e;
+        const wait = e.retryAfterMs !== undefined ? Math.min(e.retryAfterMs, 20_000) : this.retryWaitsMs[attempt];
+        await new Promise((r) => setTimeout(r, wait));
+      }
+    }
+  }
+
+  private async once(body: string): Promise<Answer> {
     let res: Response;
     try {
       res = await this.doFetch(this.url, {
         method: "POST",
         headers: { Authorization: `Bearer ${this.apiKey}`, "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify(body),
+        body,
         signal: AbortSignal.timeout(this.timeoutMs),
       });
     } catch (e) {
@@ -126,7 +144,8 @@ export class EuMode {
       } catch {
         /* the status is what matters */
       }
-      throw new CheckError(`EU Mode answered ${res.status}: ${String(msg).slice(0, 200)}`, res.status);
+      const ra = Number(res.headers.get("Retry-After"));
+      throw new CheckError(`EU Mode answered ${res.status}: ${String(msg).slice(0, 200)}`, res.status, Number.isFinite(ra) && ra >= 0 && res.headers.get("Retry-After") ? ra * 1000 : undefined);
     }
     let content: Record<string, unknown>;
     try {

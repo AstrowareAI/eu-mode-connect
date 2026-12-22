@@ -17,6 +17,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import re
 import threading
 import time
@@ -35,6 +36,7 @@ EARLIER_ARG_CHARS = 2_000           # each string inside an earlier tool call's 
 ARG_CUT = 50_000                    # each string inside a proposed tool call's arguments
 MAX_CALLS_PER_CHECK = 20            # the API judges at most 20 tool calls at once
 STAGE_WORDS = {"request": "request", "tool_result": "tool result", "action": "action", "reply": "reply"}
+log = logging.getLogger("eu-mode")
 
 
 def text_of(content) -> str:
@@ -258,7 +260,8 @@ class Guard:
     def _check(self, stage: str, messages: list, answers: list) -> tuple[Answer | None, Stop | None]:
         try:
             a = self.client.check(messages)
-        except CheckError:
+        except CheckError as e:
+            log.warning("%s check got no answer: %s", stage, e)          # status and the API's error only, never message text
             answers.append((stage, None))
             return None, self._stop_for(stage, None)
         answers.append((stage, a))

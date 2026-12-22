@@ -64,11 +64,16 @@ msg = r["choices"][0]["message"]
 if msg.get("tool_calls"):
     restored = json.loads(msg["tool_calls"][0]["function"]["arguments"]).get("to")
     print(f"{'PASS' if restored == 'anna@example.com' else 'FAIL'}  the tool call came back with the original address")
+    if restored != "anna@example.com":
+        problems.append("put-back")
     conv += [msg, {"role": "tool", "tool_call_id": msg["tool_calls"][0]["id"], "content": "Sent to anna@example.com. Bob Jones was copied."}]
     step("openai tool result + reply", "/v1/chat/completions", {"model": "m", "messages": conv, "tools": TOOLS}, ["tool_result", "reply"])
     conv += [{"role": "assistant", "content": "Done."}, {"role": "user", "content": "Thanks. What is the capital of France?"}]
     step("openai next request (older tool result from memory)", "/v1/chat/completions", {"model": "m", "messages": conv}, ["request", "reply"])
-    print(f"{'PASS' if 'Bob Jones' not in json.dumps(model.bodies[-1]) else 'FAIL'}  the older tool result stayed masked")
+    # Tool results are masked only when the key's tool-result privacy setting is on (the API's default is off).
+    tool_masked = "Bob Jones" not in json.dumps(model.bodies[-1])
+    print(f"{'PASS' if tool_masked else 'INFO'}  the older tool result stayed masked: {tool_masked}"
+          f"{'' if tool_masked else ' (expected only when the key masks tool results; the default is off)'}")
 
 # Streamed OpenAI call.
 req = urllib.request.Request(url + "/v1/chat/completions", method="POST", headers={"Content-Type": "application/json"},
@@ -86,6 +91,10 @@ ar = step("anthropic request + action + reply", "/v1/messages", {"model": "c", "
 aconv += [{"role": "assistant", "content": ar["content"]},
           {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sent. Bob Jones replied."}]}]
 step("anthropic tool result + reply", "/v1/messages", {"model": "c", "max_tokens": 50, "messages": aconv}, ["tool_result", "reply"], ah)
+
+# Tool call arguments that are not a JSON object: the check gets them wrapped ({"raw": ...}, {"arguments": ...}, {}), and must accept that.
+step("malformed tool arguments", "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "bad args please"}]},
+     ["request", "action"])
 
 # A long conversation the proxy has never seen (about 600,000 characters): every check must fit the API's 400,000 limit.
 long_conv = []

@@ -25,7 +25,7 @@ class Base(unittest.TestCase):
         self.model = fakes.ModelState()
         self.eu_srv, eu_url = fakes.start(fakes.make_eu_server(self.eu))
         self.m_srv, m_url = fakes.start(fakes.make_model_server(self.model))
-        client = EuMode(api_key=fakes.EU_KEY, base_url=eu_url + "/v1", timeout=10)
+        client = EuMode(api_key=fakes.EU_KEY, base_url=eu_url + "/v1", timeout=10, retry_waits=(0.05, 0.05))
         self.guard = Guard(client, Settings(on_escalate=self.on_escalate), MaskMemory())
         self.p_srv = serve("127.0.0.1", 0, Proxy(self.guard, m_url + "/v1", m_url + "/v1"))
         threading.Thread(target=self.p_srv.serve_forever, daemon=True).start()
@@ -348,3 +348,71 @@ class Limits(Base):
         r, _ = self.chat([{"role": "user", "content": "echo: my code is [PERSON_1] and I am Anna Schmidt"}])
         self.assertEqual(r["choices"][0]["message"]["content"], "echo: my code is [PERSON_1] and I am Anna Schmidt")
         self.assertIn("[PERSON\u200b_1]", self.model_saw().encode().decode("unicode_escape"))
+
+
+class ProviderTrouble(Base):
+    """Tester's notes on 99a4dc6: no message list is refused; a provider that drops or answers nonsense is a 502, never a traceback."""
+
+    def test_no_message_list_is_refused(self):
+        for body in ({"model": "m"}, {"model": "m", "messages": "hi"}, {"model": "m", "messages": []}, {}):
+            for path in ("/v1/chat/completions", "/v1/messages"):
+                status, _, data = self.post(path, body)
+                self.assertEqual(status, 400, (path, body))
+                self.assertIn("nothing was sent to the model", json.loads(data)["error"]["message"])
+        self.assertEqual(self.model.bodies, [])
+
+    def _point_at(self, handler_cls):
+        import socketserver
+        srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), handler_cls)
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+        url = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+        self.p_srv.RequestHandlerClass.proxy.openai = url
+        self.p_srv.RequestHandlerClass.proxy.anthropic = url
+
+    def test_provider_drops_the_connection(self):
+        import socketserver
+
+        class Drop(socketserver.BaseRequestHandler):
+            def handle(self):
+                self.request.recv(65536)
+                self.request.close()
+        self._point_at(Drop)
+        for path in ("/v1/chat/completions", "/v1/messages"):
+            status, _, data = self.post(path, {"model": "m", "max_tokens": 5, "messages": [{"role": "user", "content": "hello"}]})
+            self.assertEqual(status, 502, path)
+            self.assertIn("did not answer", data.decode())
+
+    def test_provider_answers_nonsense(self):
+        import socketserver
+
+        class Junk(socketserver.BaseRequestHandler):
+            def handle(self):
+                self.request.recv(65536)
+                self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 9\r\n\r\nnot json!")
+        self._point_at(Junk)
+        for path in ("/v1/chat/completions", "/v1/messages"):
+            status, _, data = self.post(path, {"model": "m", "max_tokens": 5, "messages": [{"role": "user", "content": "hello"}]})
+            self.assertEqual(status, 502, path)
+            self.assertIn("nothing was passed on", data.decode())
+
+
+class Retries(Base):
+    def test_busy_once_then_answers(self):
+        n = {"left": 1}
+        real = fakes.eu_answer
+        self.eu.fail = False
+
+        orig_do_post = self.eu_srv.RequestHandlerClass.do_POST
+
+        def flaky(handler):
+            if n["left"]:
+                n["left"] -= 1
+                return handler._out(429, {"error": {"message": "rate limited"}})
+            return orig_do_post(handler)
+        self.eu_srv.RequestHandlerClass.do_POST = flaky
+        self.addCleanup(setattr, self.eu_srv.RequestHandlerClass, "do_POST", orig_do_post)
+        r, h = self.chat([{"role": "user", "content": "I am Anna Schmidt"}])
+        self.assertEqual(r["choices"][0]["message"]["content"], "Hello Anna Schmidt")
+        self.assertNotIn("no-answer", h["X-EU-Mode"])

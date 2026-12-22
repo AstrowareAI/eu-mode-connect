@@ -25,6 +25,7 @@ function fakeEu(state) {
     const body = JSON.parse(init.body);
     if (init.headers.Authorization !== "Bearer eu-key") return new Response("{}", { status: 401 });
     if (state.down) return new Response(JSON.stringify({ error: { message: "down" } }), { status: 503 });
+    if (state.busy > 0) { state.busy--; return new Response(JSON.stringify({ error: { message: "rate limited" } }), { status: 429 }); }
     const msgs = body.messages, last = msgs[msgs.length - 1], checks = [];
     const bad = (m) => { state.bad.push(m); return new Response(JSON.stringify({ error: { message: m } }), { status: 400 }); };
     const total = msgs.reduce((n, m) => n + (typeof m.content === "string" ? m.content.length : JSON.stringify(m.content ?? "").length)
@@ -74,7 +75,7 @@ function fakeEu(state) {
 
 function setup(settings = {}) {
   const state = { stages: [], down: false, bad: [], sent: [] };
-  const guard = new Guard(new EuMode({ apiKey: "eu-key", baseUrl: "http://fake/v1", fetch: fakeEu(state) }), settings);
+  const guard = new Guard(new EuMode({ apiKey: "eu-key", baseUrl: "http://fake/v1", fetch: fakeEu(state), retryWaitsMs: [5, 5] }), settings);
   return { state, guard };
 }
 
@@ -186,4 +187,12 @@ test("a typed placeholder is not confused with ours", async () => {
   assert.equal(p.messages[0].content, "my code is [PERSON\u200b_1] and I am [PERSON_1]");
   const f = await guard.finish(p, { role: "assistant", content: p.messages[0].content });
   assert.equal(f.message.content, "my code is [PERSON_1] and I am Anna Schmidt");
+});
+
+test("a busy answer is tried again", async () => {
+  const { state, guard } = setup();
+  state.busy = 2;
+  const p = await guard.prepare([{ role: "user", content: "I am Anna Schmidt" }]);
+  assert.equal(p.stop, undefined);
+  assert.equal(p.messages[0].content, "I am [PERSON_1]");
 });
