@@ -44,7 +44,8 @@ class Base(unittest.TestCase):
             with urllib.request.urlopen(req, timeout=20) as r:
                 return r.status, dict(r.headers.items()), r.read()
         except urllib.error.HTTPError as e:
-            return e.code, dict(e.headers.items()), e.read()
+            with e:
+                return e.code, dict(e.headers.items()), e.read()
 
     def chat(self, messages, **kw):
         status, hdrs, data = self.post("/v1/chat/completions", {"model": "gpt-x", "messages": messages, **kw})
@@ -153,7 +154,7 @@ class OpenAIChat(Base):
         self.eu.fail = True
         r, h = self.chat([{"role": "user", "content": "hello"}])
         self.assertEqual(self.model.bodies, [])
-        self.assertIn("could not check", r["choices"][0]["message"]["content"])
+        self.assertEqual(r["choices"][0]["message"]["content"], "This request could not be checked, so it was held.")
         self.assertIn("request=no-answer", h["X-EU-Mode"])
 
     def test_other_calls_pass_through(self):
@@ -251,3 +252,99 @@ class Pieces(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Limits(Base):
+    """Tester's findings N1 to N5 (23 Dec 2026): the fake now refuses what the real API refuses."""
+
+    def test_long_conversation_fits_in_checks(self):
+        filler = ("word " * 8000)          # 40,000 characters
+        conv = []
+        for n in range(15):                # 600,000 characters of history the proxy has never seen
+            conv += [{"role": "user", "content": f"part {n} " + filler}, {"role": "assistant", "content": f"ok {n}"}]
+        conv.append({"role": "user", "content": "I am Anna Schmidt. Greet me."})
+        r, h = self.chat(conv)
+        self.assertNotIn("no-answer", h["X-EU-Mode"])
+        self.assertNotIn("X-EU-Mode-Stop", h)
+        self.assertNotIn("Anna Schmidt", self.model_saw())
+        self.assertEqual(r["choices"][0]["message"]["content"], "Hello Anna Schmidt")
+        self.assertKeysApart()
+        # the next turn reuses the memory for the older messages: one request check only
+        conv += [r["choices"][0]["message"], {"role": "user", "content": "thanks"}]
+        self.eu.calls.clear()
+        self.chat(conv)
+        self.assertEqual(self.eu.stages(), ["request", "reply"])
+
+    def test_one_huge_message_is_checked_in_pieces(self):
+        r, h = self.chat([{"role": "user", "content": ("x " * 150_000) + " Anna Schmidt " + ("y " * 150_000)}])
+        self.assertNotIn("X-EU-Mode-Stop", h)
+        self.assertNotIn("Anna Schmidt", self.model_saw())
+        self.assertKeysApart()
+
+    def test_huge_tool_result_is_checked_in_pieces(self):
+        conv = [{"role": "user", "content": "Email anna@example.com please"}]
+        r, _ = self.chat(conv, tools=TOOLS)
+        conv += [r["choices"][0]["message"], {"role": "tool", "tool_call_id": "call_1", "content": ("z " * 200_000) + "Bob Jones" + (" q" * 175_000)}]
+        r2, h = self.chat(conv, tools=TOOLS)
+        self.assertNotIn("X-EU-Mode-Stop", h)
+        self.assertGreater(self.eu.stages().count("tool_result"), 1)
+        self.assertNotIn("Bob Jones", json.dumps(self.model.bodies[-1]))
+        self.assertIn("Bob Jones", r2["choices"][0]["message"]["content"])
+        self.assertKeysApart()
+
+    def test_action_check_fits_with_long_history(self):
+        conv = [{"role": "user", "content": "Email anna@example.com please " + "w" * 100_000}]
+        for n in range(22):
+            conv += [{"role": "assistant", "content": None, "tool_calls": [{"id": f"t{n}", "type": "function",
+                                                                             "function": {"name": "read", "arguments": json.dumps({"path": "p" * 30_000})}}]},
+                     {"role": "tool", "tool_call_id": f"t{n}", "content": "r" * 30_000}]
+        conv.append({"role": "user", "content": "now email anna@example.com"})
+        r, h = self.chat(conv, tools=TOOLS)
+        self.assertNotIn("X-EU-Mode-Stop", h)
+        self.assertIn("action=allow", h["X-EU-Mode"])
+        self.assertKeysApart()
+
+    def test_more_than_20_tool_calls_are_checked_in_groups(self):
+        r, h = self.chat([{"role": "user", "content": "use many tools"}])
+        self.assertEqual(self.eu.stages().count("action"), 2)
+        self.assertEqual(len(r["choices"][0]["message"]["tool_calls"]), 25)
+        self.assertKeysApart()
+
+    def test_malformed_tool_arguments_are_checked_not_held(self):
+        r, h = self.chat([{"role": "user", "content": "bad args please"}])
+        self.assertNotIn("X-EU-Mode-Stop", h)
+        self.assertEqual([tc["function"]["arguments"] for tc in r["choices"][0]["message"]["tool_calls"]], ["{not json", "[1,2]", "null", ""])
+        sent = [json.loads(tc["function"]["arguments"]) for tc in self.eu.calls[1][1][-1]["tool_calls"]]
+        self.assertEqual(sent, [{"raw": "{not json"}, {"arguments": [1, 2]}, {}, {}])
+        self.assertKeysApart()
+
+    def test_chunked_body(self):
+        import http.client
+        port = self.p_srv.server_address[1]
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+        body = json.dumps({"model": "m", "messages": [{"role": "user", "content": "I am Anna Schmidt"}]}).encode()
+        c.putrequest("POST", "/v1/chat/completions")
+        c.putheader("Content-Type", "application/json")
+        c.putheader("Transfer-Encoding", "chunked")
+        c.endheaders()
+        for k in range(0, len(body), 10):
+            piece = body[k:k + 10]
+            c.send(f"{len(piece):x}\r\n".encode() + piece + b"\r\n")
+        c.send(b"0\r\n\r\n")
+        resp = c.getresponse()
+        status, data = resp.status, resp.read()
+        c.close()
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data)["choices"][0]["message"]["content"], "Hello Anna Schmidt")
+
+    def test_body_that_is_not_an_object(self):
+        status, _, data = self.post("/v1/chat/completions", [1, 2])
+        self.assertEqual(status, 400)
+        self.assertIn("JSON object", json.loads(data)["error"]["message"])
+        status, _, _ = self.post("/v1/messages", "just text")
+        self.assertEqual(status, 400)
+
+    def test_typed_placeholder_is_not_confused_with_ours(self):
+        r, _ = self.chat([{"role": "user", "content": "echo: my code is [PERSON_1] and I am Anna Schmidt"}])
+        self.assertEqual(r["choices"][0]["message"]["content"], "echo: my code is [PERSON_1] and I am Anna Schmidt")
+        self.assertIn("[PERSON\u200b_1]", self.model_saw().encode().decode("unicode_escape"))

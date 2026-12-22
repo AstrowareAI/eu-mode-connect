@@ -3,7 +3,7 @@
     EU_MODE_API_KEY_FILE=~/.keys/eu-mode.key python3 tests/live_check.py
 
 It confirms that the API accepts every shape the proxy sends, at all four stages, in both formats, and that masking reaches the model.
-Prints stages and decisions only, never text or keys. Each run makes about 12 checks (billed as usual on the key).
+Prints stages and decisions only, never text or keys. Each run makes about 20 checks, one of them a long conversation of about 600,000 characters (billed as usual on the key).
 """
 import json
 import os
@@ -86,6 +86,19 @@ ar = step("anthropic request + action + reply", "/v1/messages", {"model": "c", "
 aconv += [{"role": "assistant", "content": ar["content"]},
           {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sent. Bob Jones replied."}]}]
 step("anthropic tool result + reply", "/v1/messages", {"model": "c", "max_tokens": 50, "messages": aconv}, ["tool_result", "reply"], ah)
+
+# A long conversation the proxy has never seen (about 600,000 characters): every check must fit the API's 400,000 limit.
+long_conv = []
+for n in range(15):
+    long_conv += [{"role": "user", "content": f"Part {n} of my notes. " + "The weather was fine and the meeting ran long. " * 850},
+                  {"role": "assistant", "content": f"Noted part {n}."}]
+long_conv.append({"role": "user", "content": "Thanks. Please summarise in one line."})
+lr, ls, lstop = post("/v1/chat/completions", {"model": "m", "messages": long_conv})
+lok = "no-answer" not in ls and not lstop and set(s.split("=")[0] for s in ls.split("; ")) <= {"request", "reply"}
+print(f"{'PASS' if lok else 'FAIL'}  long conversation ({sum(len(m['content']) for m in long_conv):,} characters): {ls.count('request=')} request checks, "
+      f"{ls.count('reply=')} reply checks{'  STOP ' + lstop if lstop else ''}")
+if not lok:
+    problems.append("long conversation")
 
 p_srv.shutdown()
 m_srv.shutdown()

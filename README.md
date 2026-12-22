@@ -69,7 +69,7 @@ Shadow mode, enforce mode and which checks run are set per key in the console. T
 | `--openai-upstream` | `EU_MODE_OPENAI_UPSTREAM` | `https://api.openai.com/v1` |
 | `--anthropic-upstream` | `EU_MODE_ANTHROPIC_UPSTREAM` | `https://api.anthropic.com/v1` |
 | `--on-escalate block\|allow` | `EU_MODE_ON_ESCALATE` | `block` |
-| `--on-error block\|allow` (EU Mode did not answer) | `EU_MODE_ON_ERROR` | `block` |
+| `--on-error block\|allow` (a step could not be checked) | `EU_MODE_ON_ERROR` | `block` |
 
 ### Good to know
 
@@ -77,6 +77,10 @@ Shadow mode, enforce mode and which checks run are set per key in the console. T
 - A streamed call is answered as a stream, but the model's answer is fetched whole first, so it is checked before anyone sees it. Text arrives in one piece.
 - Your system prompt is not checked or masked. Images and files are not checked.
 - How each message was masked is kept in the proxy's memory, so later steps of the same agent loop reuse the same placeholders without a new check. Nothing is written to disk. The log carries stages, decisions and check names, never text.
+- Long conversations are checked in parts: one check carries at most 120,000 characters. A person's new message is checked with as much recent conversation as fits; older messages keep the masking they got when they were new. The first call of a long conversation the proxy has not seen before checks the older messages too, in parts.
+- More than 20 tool calls in one answer are checked 20 at a time. Very long strings inside tool call arguments are shortened for the check only; the call itself goes on as the model wrote it.
+- If the model writes tool call arguments that are not a JSON object, the check still reads them (wrapped as `{"raw": ...}`), and the call goes on to your agent unchanged.
+- Text a person types that looks like a placeholder, such as `[PERSON_1]`, gets an invisible mark on the way to the model and comes back exactly as typed.
 - Each check is billed on your EU Mode key as usual (input tokens).
 
 ## The core, in your own code

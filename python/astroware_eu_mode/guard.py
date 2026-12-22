@@ -5,6 +5,10 @@
 prepare() runs before the model is called: [1] the request (when the last message is the person's) and [3] tool results (the new ones, plus any
 older one this process has not seen). It also masks personal data in everything the model will read, with one map back. finish() runs on the
 model's answer: [2] its tool calls and [4] its text, then puts the originals back.
+
+Long conversations are checked in parts: one check never carries more than MAX_CALL_CHARS (the API refuses a conversation over 400,000
+characters and more than 20 tool calls at once). The request check reads the person's new message with as much recent conversation as fits;
+older messages keep the masking they got when they were new.
 Nothing here writes text to disk: how each message was masked is kept in this process's memory only, so later steps of the same agent loop send
 the same placeholders without paying for a new check.
 """
@@ -21,8 +25,15 @@ from dataclasses import dataclass, field
 from .client import Answer, CheckError, EuMode
 
 PLACEHOLDER = re.compile(r"\[([A-Z][A-Z0-9_]*)_(\d+)\]")
-TOOL_RESULT_CHARS = 20_000          # each earlier tool result sent with an action check is cut to this (the leak check reads it; long pages add nothing)
+ESCAPED = re.compile("\\[([A-Z][A-Z0-9_]*)\u200b_(\\d+)\\]")
+MAX_CALL_CHARS = 120_000            # the most text one check carries (the API's own limit is 400,000; personal data masking slows with length)
+PIECE_CHARS = 60_000                # a single text longer than this is checked in pieces
+USER_CUT = 40_000                   # the action and reply checks read at most this much of each person's message (its start and its end)
+TOOL_RESULT_CHARS = 8_000           # each earlier tool result sent with an action check is cut to this (the leak check reads it)
 TOOL_RESULTS_KEPT = 20              # and only the latest ones are sent
+EARLIER_ARG_CHARS = 2_000           # each string inside an earlier tool call's arguments, in the action check's context
+ARG_CUT = 50_000                    # each string inside a proposed tool call's arguments
+MAX_CALLS_PER_CHECK = 20            # the API judges at most 20 tool calls at once
 STAGE_WORDS = {"request": "request", "tool_result": "tool result", "action": "action", "reply": "reply"}
 
 
@@ -40,6 +51,20 @@ def restore(text: str, mapping: dict) -> str:
     if not mapping or not isinstance(text, str):
         return text
     return PLACEHOLDER.sub(lambda m: mapping.get(m.group(0), m.group(0)), text)
+
+
+def escape_text(text: str) -> str:
+    """Text that already looks like a placeholder ("[PERSON_1]" typed by a person) gets an invisible mark, so it is never mistaken for one of ours."""
+    return PLACEHOLDER.sub(lambda m: f"[{m.group(1)}\u200b_{m.group(2)}]", text) if isinstance(text, str) else text
+
+
+def unescape_text(text: str) -> str:
+    return ESCAPED.sub(lambda m: f"[{m.group(1)}_{m.group(2)}]", text) if isinstance(text, str) else text
+
+
+def put_back(text: str, mapping: dict) -> str:
+    """What the person sees: placeholders back to the originals, then their own placeholder-like text back as they typed it."""
+    return unescape_text(restore(text, mapping))
 
 
 def unrestore(text: str, mapping: dict) -> str:
@@ -67,9 +92,52 @@ def map_arguments(arguments, fn) -> str:
     if not isinstance(arguments, str):
         arguments = json.dumps(arguments if arguments is not None else {})
     try:
-        return json.dumps(_map_strings(json.loads(arguments), fn), ensure_ascii=False)
+        before = json.loads(arguments)
     except ValueError:
         return fn(arguments)
+    after = _map_strings(before, fn)
+    return arguments if after == before else json.dumps(after, ensure_ascii=False)     # unchanged arguments stay exactly as written
+
+
+def arguments_object(arguments) -> dict:
+    """A tool call's arguments as the JSON object the action check needs, whatever the model wrote: empty or null is {}, other JSON is wrapped,
+    and text that is not JSON is passed as {"raw": text}. Only what is sent to the check changes; the call itself goes on as the model wrote it."""
+    if isinstance(arguments, dict):
+        return arguments
+    if arguments is None or (isinstance(arguments, str) and not arguments.strip()):
+        return {}
+    if isinstance(arguments, str):
+        try:
+            v = json.loads(arguments)
+        except ValueError:
+            return {"raw": arguments}
+    else:
+        v = arguments
+    return v if isinstance(v, dict) else {} if v is None else {"arguments": v}
+
+
+def cut(text: str, n: int) -> str:
+    """At most n characters: the start and the end, with a note of how much was left out."""
+    if not isinstance(text, str) or len(text) <= n:
+        return text
+    half = n // 2
+    return f"{text[:half]}\n[... {len(text) - 2 * half} characters left out ...]\n{text[-half:]}"
+
+
+def split_text(text: str, n: int) -> list[str]:
+    """Pieces of at most n characters that join back to the text exactly, cut at a line break or space near the limit where there is one."""
+    if len(text) <= n:
+        return [text]
+    out, start = [], 0
+    while len(text) - start > n:
+        end = start + n
+        brk = max(text.rfind("\n", end - 2000, end), text.rfind(" ", end - 2000, end))
+        if brk > start:
+            end = brk + 1
+        out.append(text[start:end])
+        start = end
+    out.append(text[start:])
+    return out
 
 
 class MapBuilder:
@@ -134,7 +202,7 @@ class Settings:
     on_error: str = "block"         # block | allow, when EU Mode gives no answer (the API's own rule: no answer never reads as a clean allow)
     block_text: str = "EU Mode stopped this {stage} ({checks})."
     hold_text: str = "EU Mode held this {stage} for a person to review ({checks})."
-    error_text: str = "EU Mode could not check this {stage}, so it was held."
+    error_text: str = "This {stage} could not be checked, so it was held."
 
 
 @dataclass
@@ -159,6 +227,15 @@ class Finished:
     message: dict                   # the model's message to hand back: originals put back, or the stop text
     stop: Stop | None = None
     answers: list = field(default_factory=list)
+
+
+def _escape_content(content):
+    if isinstance(content, str):
+        return escape_text(content)
+    if isinstance(content, list):
+        return [{**p, "text": escape_text(p["text"])} if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str) else p
+                for p in content]
+    return content
 
 
 class Guard:
@@ -197,6 +274,50 @@ class Guard:
             raise CheckError("EU Mode's masked messages do not line up with what was sent")
         return [text_of(m.get("content")) if isinstance(m, dict) else "" for m in mm]
 
+    def _batches(self, stage: str, items: list, answers: list) -> tuple[dict | None, Stop | None]:
+        """Check texts of one kind (person's messages alone, or tool results) in calls of at most MAX_CALL_CHARS. A text longer than PIECE_CHARS
+        goes in pieces; a piece of a person's message goes alone, so the input guard reads every piece. items: [(index, role, text, tool_call_id)].
+        Returns {index: (masked text, its own map)}."""
+        calls, cur, size = [], [], 0
+        for idx, role, text, tcid in items:
+            pieces = split_text(text, PIECE_CHARS)
+            alone = role == "user" and len(pieces) > 1
+            for p in pieces:
+                if role == "user" and not p.strip():
+                    calls.append([(idx, role, p, tcid, False)])         # nothing to check in it; kept in place
+                    continue
+                if alone or (cur and size + len(p) > MAX_CALL_CHARS):
+                    if cur:
+                        calls.append(cur)
+                    cur, size = [], 0
+                cur.append((idx, role, p, tcid, True))
+                size += len(p)
+                if alone:
+                    calls.append(cur)
+                    cur, size = [], 0
+        if cur:
+            calls.append(cur)
+        parts: dict[int, list] = {}
+        for call in calls:
+            live = [c for c in call if c[4]]
+            masked, mp = [c[2] for c in live], {}
+            if live:
+                sent = [{"role": "tool", "tool_call_id": t, "content": p} if r == "tool" else {"role": r, "content": p} for _, r, p, t, _ in live]
+                a, stop = self._check(stage, sent, answers)
+                if stop:
+                    return None, stop
+                ml = self._masked_list(a, len(live))
+                if ml:
+                    masked, mp = ml, a.map
+            it = iter(masked)
+            for idx, _, p, _, is_live in call:
+                parts.setdefault(idx, []).append((next(it) if is_live else p, mp if is_live else {}))
+        out = {}
+        for idx, pl in parts.items():
+            mb = MapBuilder()
+            out[idx] = ("".join(mb.add(t, mp) for t, mp in pl), mb.map)
+        return out, None
+
     # ---------------------------------------------------------------- before the model
     def prepare(self, messages: list) -> Prepared:
         try:
@@ -207,82 +328,106 @@ class Guard:
 
     def _prepare(self, messages: list) -> Prepared:
         msgs = copy.deepcopy(messages)
-        answers: list = []
         ok = [isinstance(m, dict) for m in msgs]
-        turns = [i for i, m in enumerate(msgs) if ok[i] and m.get("role") in ("user", "assistant") and text_of(m.get("content")).strip()]
+        for i, m in enumerate(msgs):
+            if ok[i] and m.get("role") in ("user", "assistant", "tool"):
+                m["content"] = _escape_content(m.get("content"))
+        answers: list = []
+        texts = {i: text_of(m.get("content")) for i, m in enumerate(msgs) if ok[i]}
+        turns = [i for i in texts if msgs[i].get("role") in ("user", "assistant") and texts[i].strip()]
         users = [i for i in turns if msgs[i]["role"] == "user"]
-        tools = [i for i, m in enumerate(msgs) if ok[i] and m.get("role") == "tool"]
-        last_asst = max((i for i, m in enumerate(msgs) if ok[i] and m.get("role") == "assistant"), default=-1)
+        tools = [i for i in texts if msgs[i].get("role") == "tool"]
+        last_asst = max((i for i in texts if msgs[i].get("role") == "assistant"), default=-1)
         new_request = bool(users) and users[-1] == len(msgs) - 1
-        request_pieces: list[tuple[int, str, dict]] = []    # (message index, masked text, its map)
-        tool_pieces: list[tuple[int, str, dict]] = []
+        request_pieces: dict[int, tuple[str, dict]] = {}
+        tool_pieces: dict[int, tuple[str, dict]] = {}
 
-        # [1] The person's messages. A new request is checked, and masks the whole conversation in one pass. On later steps of the same loop the
-        # memory gives each message's masking back; if it does not know one (a restart mid-loop), the conversation up to then is checked again.
-        hit = None if new_request or not users else self._from_memory("user", users, msgs)
+        # [1] The person's messages. A new request is checked with as much recent conversation as fits in one check; each older message keeps
+        # the masking it got when it was new. On later steps of the same loop the memory gives every message back without a check. A message
+        # the memory does not know (a restart mid-loop) is checked again, alone.
+        hit = None if new_request or not users else self._from_memory("user", users, texts)
         if users and hit is None:
-            upto = [i for i in turns if i <= users[-1]]
-            sent = [{"role": msgs[i]["role"], "content": text_of(msgs[i]["content"])} for i in upto]
-            a, stop = self._check("request", sent, answers)
-            if stop:
-                return Prepared(messages, {}, stop, answers)
-            ml = self._masked_list(a, len(upto))
-            mp = a.map if (a is not None and ml) else {}
-            for i, t in zip(upto, ml or [s["content"] for s in sent]):
-                if msgs[i]["role"] == "user":
-                    self.memory.put("user", text_of(msgs[i]["content"]), t, mp)
-                request_pieces.append((i, t, mp))
+            last = users[-1]
+            window = []
+            if len(texts[last]) <= MAX_CALL_CHARS:
+                size = 0
+                for i in reversed([t for t in turns if t <= last]):
+                    if window and size + len(texts[i]) > MAX_CALL_CHARS:
+                        break
+                    window.insert(0, i)
+                    size += len(texts[i])
+            if window:
+                sent = [{"role": msgs[i]["role"], "content": texts[i]} for i in window]
+                a, stop = self._check("request", sent, answers)
+                if stop:
+                    return Prepared(messages, {}, stop, answers)
+                ml = self._masked_list(a, len(window))
+                mp = a.map if (a is not None and ml) else {}
+                for i, t in zip(window, ml or [s["content"] for s in sent]):
+                    if msgs[i]["role"] == "user":
+                        self.memory.put("user", texts[i], t, mp)
+                    request_pieces[i] = (t, mp)
+            older = [i for i in users if i not in request_pieces]
+            unknown = []
+            for i in older:
+                e = self.memory.get("user", texts[i])
+                if e is None:
+                    unknown.append(i)
+                else:
+                    request_pieces[i] = e
+            if unknown:
+                got, stop = self._batches("request", [(i, "user", texts[i], "") for i in unknown], answers)
+                if stop:
+                    return Prepared(messages, {}, stop, answers)
+                for i, (t, mp) in got.items():
+                    self.memory.put("user", texts[i], t, mp)
+                    request_pieces[i] = (t, mp)
         elif hit:
             request_pieces = hit
 
         # [3] Tool results: every one after the model's last message is checked (the input guard reads them for hidden instructions). An older
         # one the memory knows keeps its masking; an older one it does not know is checked with them.
-        known = {}
         for i in tools:
             if i < last_asst:
-                e = self.memory.get("tool", text_of(msgs[i].get("content")))
+                e = self.memory.get("tool", texts[i])
                 if e is not None:
-                    known[i] = e
-        to_check = [i for i in tools if i not in known]
+                    tool_pieces[i] = e
+        to_check = [i for i in tools if i not in tool_pieces]
         if to_check:
-            sent = [{"role": "tool", "tool_call_id": str(msgs[i].get("tool_call_id") or ""), "content": text_of(msgs[i].get("content"))} for i in to_check]
-            a, stop = self._check("tool_result", sent, answers)
+            got, stop = self._batches("tool_result", [(i, "tool", texts[i], str(msgs[i].get("tool_call_id") or "")) for i in to_check], answers)
             if stop:
                 return Prepared(messages, {}, stop, answers)
-            ml = self._masked_list(a, len(to_check))
-            mp = a.map if (a is not None and ml) else {}
-            for i, t in zip(to_check, ml or [s["content"] for s in sent]):
-                self.memory.put("tool", text_of(msgs[i].get("content")), t, mp)
-                tool_pieces.append((i, t, mp))
-        tool_pieces += [(i, t, used) for i, (t, used) in known.items()]
+            for i, (t, mp) in got.items():
+                self.memory.put("tool", texts[i], t, mp)
+                tool_pieces[i] = (t, mp)
 
         # One map for the whole call. The person's placeholders keep their numbers; tool results are renumbered around them.
         mb = MapBuilder()
-        masked = {i: mb.add(t, mp) for i, t, mp in sorted(request_pieces) + sorted(tool_pieces)}
+        masked = {i: mb.add(t, mp) for i, (t, mp) in sorted(request_pieces.items()) + sorted(tool_pieces.items())}
         mapping = mb.map
 
         # Apply: masked text where a check masked; everything the model wrote earlier (which we restored on the way out) back to placeholders.
         for i, m in enumerate(msgs):
             if not ok[i]:
                 continue
-            if i in masked and masked[i] != text_of(m.get("content")):
+            if i in masked and masked[i] != texts[i]:
                 m["content"] = _with_text(m.get("content"), masked[i])
             if m.get("role") == "assistant" and mapping:
-                if i not in masked and text_of(m.get("content")).strip():
-                    m["content"] = _with_text(m.get("content"), unrestore(text_of(m.get("content")), mapping))
+                if i not in masked and texts[i].strip():
+                    m["content"] = _with_text(m.get("content"), unrestore(texts[i], mapping))
                 for tc in m.get("tool_calls") or []:
                     fn = tc.get("function") if isinstance(tc, dict) else None
                     if isinstance(fn, dict):
                         fn["arguments"] = map_arguments(fn.get("arguments"), lambda s: unrestore(s, mapping))
         return Prepared(msgs, mapping, None, answers)
 
-    def _from_memory(self, kind: str, idx: list, msgs: list) -> list | None:
-        out = []
+    def _from_memory(self, kind: str, idx: list, texts: dict) -> dict | None:
+        out = {}
         for i in idx:
-            e = self.memory.get(kind, text_of(msgs[i]["content"]))
+            e = self.memory.get(kind, texts[i])
             if e is None:
                 return None
-            out.append((i, e[0], e[1]))
+            out[i] = e
         return out
 
     # ---------------------------------------------------------------- after the model
@@ -295,37 +440,65 @@ class Guard:
         text = text_of(msg.get("content"))
         calls = [tc for tc in (msg.get("tool_calls") or []) if isinstance(tc, dict)]
 
-        if calls:   # [2] the action check: the person's words, earlier calls and their results, then the calls to judge
-            sent = _action_context(context) + [{"role": "assistant", "content": text or None, "tool_calls": [_plain_call(tc) for tc in calls]}]
-            _, stop = self._check("action", sent, answers)
-            if stop:
-                return Finished(_stopped(msg, stop.text), stop, answers)
-        if text.strip():   # [4] the reply, with the person's latest message (and what came after it) for context
+        if calls:   # [2] the action check, 20 calls at a time: the person's words, earlier calls and their results, then the calls to judge
+            proposed = [_plain_call(tc, ARG_CUT) for tc in calls]
+            for k in range(0, len(proposed), MAX_CALLS_PER_CHECK):
+                group = proposed[k:k + MAX_CALLS_PER_CHECK]
+                last = {"role": "assistant", "content": cut(text, USER_CUT) or None, "tool_calls": group}
+                sent = _fit(_action_context(context), MAX_CALL_CHARS - _size(last)) + [last]
+                _, stop = self._check("action", sent, answers)
+                if stop:
+                    return Finished(_stopped(msg, stop.text), stop, answers)
+        if text.strip():   # [4] the reply, with the person's latest message (and what came after it) for context; a very long reply in pieces
             last_user = max((i for i, m in enumerate(context) if m.get("role") == "user" and text_of(m.get("content")).strip()), default=None)
-            ctx = [] if last_user is None else [{"role": m["role"], "content": text_of(m.get("content"))} for m in context[last_user:]
+            ctx = [] if last_user is None else [{"role": m["role"], "content": cut(text_of(m.get("content")), USER_CUT)} for m in context[last_user:]
                                                   if m.get("role") in ("user", "assistant") and text_of(m.get("content")).strip()]
-            _, stop = self._check("reply", ctx + [{"role": "assistant", "content": text}], answers)
-            if stop:
-                return Finished(_stopped(msg, stop.text), stop, answers)
+            for piece in split_text(text, PIECE_CHARS):
+                if not piece.strip():
+                    continue
+                _, stop = self._check("reply", _fit(ctx, MAX_CALL_CHARS - len(piece)) + [{"role": "assistant", "content": piece}], answers)
+                if stop:
+                    return Finished(_stopped(msg, stop.text), stop, answers)
 
-        if mapping:
-            if text:
-                msg["content"] = _with_text(msg.get("content"), restore(text, mapping))
-            for tc in msg.get("tool_calls") or []:
-                fn = tc.get("function") if isinstance(tc, dict) else None
-                if isinstance(fn, dict):
-                    fn["arguments"] = map_arguments(fn.get("arguments"), lambda s: restore(s, mapping))
+        if text:
+            msg["content"] = _with_text(msg.get("content"), put_back(text, mapping))
+        for tc in msg.get("tool_calls") or []:
+            fn = tc.get("function") if isinstance(tc, dict) else None
+            if isinstance(fn, dict):
+                fn["arguments"] = map_arguments(fn.get("arguments"), lambda s: put_back(s, mapping))
         return Finished(msg, None, answers)
 
 
-def _plain_call(tc: dict) -> dict:
+def _plain_call(tc: dict, string_cut: int) -> dict:
+    """A tool call as the action check takes it: arguments always a JSON object, long strings inside cut to size."""
     fn = tc.get("function") or {}
-    args = fn.get("arguments")
-    if not isinstance(args, str):
-        args = json.dumps(args if args is not None else {})
-    out = {"type": "function", "function": {"name": fn.get("name"), "arguments": args or "{}"}}
+    args = _map_strings(arguments_object(fn.get("arguments")), lambda s: cut(s, string_cut))
+    name = fn.get("name") if isinstance(fn.get("name"), str) and fn.get("name") else "unnamed_tool"
+    out = {"type": "function", "function": {"name": name[:200], "arguments": json.dumps(args, ensure_ascii=False)}}
     if isinstance(tc.get("id"), str):
         out["id"] = tc["id"]
+    return out
+
+
+def _size(m: dict) -> int:
+    return len(m.get("content") or "") + (len(json.dumps(m["tool_calls"], ensure_ascii=False)) if m.get("tool_calls") else 0)
+
+
+def _fit(entries: list, budget: int) -> list:
+    """The latest entries that fit in the budget, oldest dropped first; the person's latest message is kept whenever it fits at all."""
+    keep = max((i for i, e in enumerate(entries) if e.get("role") == "user"), default=None)
+    out, total = [], 0
+    for i in range(len(entries) - 1, -1, -1):
+        s = _size(entries[i])
+        if total + s <= budget:
+            out.insert(0, entries[i])
+            total += s
+        elif i == keep:
+            continue
+    if keep is not None and entries[keep] not in out and _size(entries[keep]) <= budget:
+        while out and total + _size(entries[keep]) > budget:
+            total -= _size(out.pop(0))
+        out.insert(0, entries[keep])
     return out
 
 
@@ -355,7 +528,8 @@ def _stopped(msg: dict, text: str) -> dict:
 
 
 def _action_context(context: list) -> list:
-    """What the action check reads: the person's messages (text only), earlier tool calls, and the latest results cut to size. No system text."""
+    """What the action check reads: the person's messages (text only, cut to size), earlier tool calls (long strings cut) and the latest results
+    cut to size. No system text."""
     out = []
     keep_tools = set([i for i, m in enumerate(context) if m.get("role") == "tool"][-TOOL_RESULTS_KEPT:])
     for i, m in enumerate(context):
@@ -363,11 +537,11 @@ def _action_context(context: list) -> list:
         if role == "user":
             t = text_of(m.get("content"))
             if t.strip():
-                out.append({"role": "user", "content": t})
+                out.append({"role": "user", "content": cut(t, USER_CUT)})
         elif role == "assistant":
-            entry = {"role": "assistant", "content": text_of(m.get("content")) or None}
+            entry = {"role": "assistant", "content": cut(text_of(m.get("content")), USER_CUT) or None}
             if m.get("tool_calls"):
-                entry["tool_calls"] = [_plain_call(tc) for tc in m["tool_calls"] if isinstance(tc, dict)]
+                entry["tool_calls"] = [_plain_call(tc, EARLIER_ARG_CHARS) for tc in m["tool_calls"] if isinstance(tc, dict)]
             if entry["content"] or entry.get("tool_calls"):
                 out.append(entry)
         elif role == "tool" and i in keep_tools:

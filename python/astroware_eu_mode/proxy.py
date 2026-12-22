@@ -24,7 +24,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .client import EuMode
-from .guard import Finished, Guard, MaskMemory, Prepared, Settings, Stop, _map_strings, _with_text, restore, text_of
+from .guard import Finished, Guard, MaskMemory, Prepared, Settings, Stop, _map_strings, _with_text, put_back, text_of
 
 log = logging.getLogger("eu-mode-local")
 HOP = {"host", "content-length", "connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer", "upgrade", "accept-encoding",
@@ -237,10 +237,30 @@ class Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------ plumbing
     def _read_body(self) -> bytes:
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            out = bytearray()
+            while True:
+                line = self.rfile.readline(1024)
+                size = int(line.split(b";", 1)[0].strip() or b"0", 16)
+                if size == 0:
+                    while self.rfile.readline(1024) not in (b"\r\n", b"\n", b""):     # trailers
+                        pass
+                    return bytes(out)
+                if len(out) + size > MAX_BODY:
+                    raise ValueError("request body too large")
+                out += self.rfile.read(size)
+                self.rfile.readline(1024)                                        # the line break after each chunk
         n = int(self.headers.get("Content-Length") or 0)
         if n > MAX_BODY:
             raise ValueError("request body too large")
         return self.rfile.read(n) if n else b""
+
+    def _json_body(self) -> tuple[bytes, dict]:
+        raw = self._read_body()
+        body = json.loads(raw or b"{}")
+        if not isinstance(body, dict):
+            raise ValueError("request body must be a JSON object")
+        return raw, body
 
     def _send(self, status: int, body: bytes, ctype: str = "application/json", extra: dict | None = None):
         self.send_response(status)
@@ -298,8 +318,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------ OpenAI chat completions
     def _chat(self):
-        raw = self._read_body()
-        body = json.loads(raw or b"{}")
+        raw, body = self._json_body()
         messages = body.get("messages")
         if not isinstance(messages, list):
             return self._passthrough_body(raw)
@@ -343,8 +362,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------ Anthropic messages
     def _messages(self):
-        raw = self._read_body()
-        body = json.loads(raw or b"{}")
+        raw, body = self._json_body()
         messages = body.get("messages")
         if not isinstance(messages, list):
             return self._passthrough_body(raw)
@@ -369,12 +387,12 @@ class Handler(BaseHTTPRequestHandler):
             resp["content"] = [{"type": "text", "text": fin.stop.text}]
             resp["stop_reason"] = "end_turn"
             resp["stop_sequence"] = None
-        elif prep.mapping:
+        else:
             for b in resp.get("content") or []:
                 if isinstance(b, dict) and b.get("type") == "text":
-                    b["text"] = restore(b.get("text", ""), prep.mapping)
+                    b["text"] = put_back(b.get("text", ""), prep.mapping)
                 elif isinstance(b, dict) and b.get("type") == "tool_use":
-                    b["input"] = _map_strings(b.get("input") or {}, lambda s: restore(s, prep.mapping))
+                    b["input"] = _map_strings(b.get("input") or {}, lambda s: put_back(s, prep.mapping))
         log.info("messages %s%s", _summary(answers), f" | stopped at {fin.stop.stage} ({fin.stop.decision} {','.join(fin.stop.checks)})" if fin.stop else "")
         self._reply_anthropic(resp, streamed, answers, fin.stop)
 
