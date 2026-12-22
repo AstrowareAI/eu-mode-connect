@@ -1,0 +1,120 @@
+# EU Mode connectors
+
+Check every step of an AI agent with [EU Mode](https://astroware.ai): the EU AI Act check, personal data masking, prompt injection in tool results, and risky tool calls. Your model key stays with you.
+
+```
+ agent --> EU Mode Local (on your machine) --(text to check)--> EU Mode API
+                 |
+                 +--(masked conversation, your own model key)--> your model provider
+```
+
+This repository holds:
+
+| Part | What it is | Status |
+|---|---|---|
+| `python/` | EU Mode Local, a proxy you run next to your agent, and the Python core it is built on | slice 1 |
+| `typescript/` | The same core for JavaScript and TypeScript agents | slice 1 |
+
+No dependencies: the Python part uses the standard library only; the TypeScript part uses the platform's `fetch`.
+
+## EU Mode Local (the proxy)
+
+Run it, then point your agent's model address at it. Nothing else changes in your code.
+
+```bash
+export EU_MODE_API_KEY=...        # your EU Mode key from the console
+cd python && python3 -m astroware_eu_mode
+```
+
+It listens on `http://127.0.0.1:8787`.
+
+| Your agent uses | Set |
+|---|---|
+| The OpenAI SDK, or any framework with an OpenAI-compatible model setting | `base_url="http://127.0.0.1:8787/v1"` |
+| Claude Code, the Claude Agent SDK, or the Anthropic SDK | `ANTHROPIC_BASE_URL=http://127.0.0.1:8787` |
+| Another OpenAI-compatible provider | start the proxy with `--openai-upstream https://your-provider/v1` |
+
+Your agent keeps sending its own model key. The proxy passes it to your model provider and never to Astroware.
+
+### What it checks
+
+| When | Check | If it finds something |
+|---|---|---|
+| A person's message goes in | AI Act, input guard, personal data, your Custom Policies | personal data is replaced with placeholders such as `[PERSON_1]` before your model reads it |
+| A tool returns a result | input guard (instructions hidden in the result), personal data | the result is masked the same way |
+| The model asks to run a tool | Auto Mode | the call is stopped before your agent runs it |
+| The model answers | AI Act, output guard, your Custom Policies | the answer is replaced by a short notice |
+
+When the model's answer or tool call uses placeholders, the proxy puts the originals back before your agent sees it.
+
+Each decision from EU Mode:
+
+| Decision | What the proxy does |
+|---|---|
+| allow | carries on |
+| mask | sends the masked text to your model, puts the originals back in its answer |
+| escalate | stops the step, because agent frameworks have no "hold for a person" (change with `--on-escalate allow`) |
+| block | stops the step and says which check stopped it |
+
+A stopped step comes back as a normal answer from the model, so your agent shows the notice and carries on. The response header `X-EU-Mode` lists each check and its decision; `X-EU-Mode-Stop` says which step stopped and why.
+
+Shadow mode, enforce mode and which checks run are set per key in the console. The proxy follows what EU Mode answers; no setting in the proxy changes that.
+
+### Settings
+
+| Flag | Environment | Default |
+|---|---|---|
+| `--port` | `EU_MODE_LOCAL_PORT` | `8787` |
+| `--host` | `EU_MODE_LOCAL_HOST` | `127.0.0.1` |
+| `--openai-upstream` | `EU_MODE_OPENAI_UPSTREAM` | `https://api.openai.com/v1` |
+| `--anthropic-upstream` | `EU_MODE_ANTHROPIC_UPSTREAM` | `https://api.anthropic.com/v1` |
+| `--on-escalate block\|allow` | `EU_MODE_ON_ESCALATE` | `block` |
+| `--on-error block\|allow` (EU Mode did not answer) | `EU_MODE_ON_ERROR` | `block` |
+
+### Good to know
+
+- Only chat calls are checked: `POST /v1/chat/completions` and `POST /v1/messages`. Every other call (model lists, token counts, embeddings) goes to your provider unchanged.
+- A streamed call is answered as a stream, but the model's answer is fetched whole first, so it is checked before anyone sees it. Text arrives in one piece.
+- Your system prompt is not checked or masked. Images and files are not checked.
+- How each message was masked is kept in the proxy's memory, so later steps of the same agent loop reuse the same placeholders without a new check. Nothing is written to disk. The log carries stages, decisions and check names, never text.
+- Each check is billed on your EU Mode key as usual (input tokens).
+
+## The core, in your own code
+
+Python:
+
+```python
+from astroware_eu_mode import EuMode, Guard
+
+guard = Guard(EuMode())                      # reads EU_MODE_API_KEY
+prepared = guard.prepare(messages)           # OpenAI-shaped messages
+if prepared.stop:
+    show(prepared.stop.text)
+else:
+    answer = call_your_model(prepared.messages)
+    finished = guard.finish(prepared, answer)   # the model's message
+    show(finished.message)                   # originals put back, or the stop notice
+```
+
+TypeScript:
+
+```ts
+import { EuMode, Guard } from "@astroware/eu-mode";
+
+const guard = new Guard(new EuMode());
+const prepared = await guard.prepare(messages);
+const finished = prepared.stop ? null : await guard.finish(prepared, await callYourModel(prepared.messages));
+```
+
+## Tests
+
+```bash
+cd python && python3 -m unittest tests.test_proxy
+cd typescript && npm test
+```
+
+`python/tests/live_check.py` runs the proxy against the real EU Mode API with a fake model, so no model key is needed.
+
+## Licence
+
+Apache-2.0
