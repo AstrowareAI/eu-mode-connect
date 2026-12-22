@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "astroware-eu-mode"
+version = "0.1.0"
+description = "Check every step of an AI agent with EU Mode (AI Act, personal data, prompt injection, risky tool calls). Your model key stays with you."
+readme = "../README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+eu-mode-local = "astroware_eu_mode.proxy:main"
+
+[tool.setuptools]
+packages = ["astroware_eu_mode"]
