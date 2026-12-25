@@ -1,6 +1,6 @@
 {
   "name": "@astroware/eu-mode",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Check every step of an AI agent with EU Mode (AI Act, personal data, prompt injection, risky tool calls). Your model key stays with you.",
   "license": "Apache-2.0",
   "type": "module",
@@ -15,5 +15,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "tsc -p tsconfig.json && node --test test/guard.test.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.5.3"
   }
 }

@@ -19,12 +19,15 @@ No dependencies: the Python part uses the standard library only; the TypeScript 
 
 ## EU Mode Local (the proxy)
 
-Run it, then point your agent's model address at it. Nothing else changes in your code.
+Install it from GitHub, run it, then point your agent's model address at it. Nothing else changes in your code.
 
 ```bash
+pip install "git+https://github.com/AstrowareAI/eu-mode-connect#subdirectory=python"
 export EU_MODE_API_KEY=...        # your EU Mode key from the console
-cd python && python3 -m astroware_eu_mode
+eu-mode-local
 ```
+
+From a clone of this repository, `cd python && python3 -m astroware_eu_mode` does the same.
 
 It listens on `http://127.0.0.1:8787`.
 
@@ -101,7 +104,13 @@ else:
     show(finished.message)                   # originals put back, or the stop notice
 ```
 
-TypeScript:
+TypeScript (the npm package comes later; until then, build it from a clone and install the folder):
+
+```bash
+git clone https://github.com/AstrowareAI/eu-mode-connect
+cd eu-mode-connect/typescript && npm install && npm run build
+cd your-project && npm install /path/to/eu-mode-connect/typescript
+```
 
 ```ts
 import { EuMode, Guard } from "@astroware/eu-mode";
@@ -115,7 +124,7 @@ const finished = prepared.stop ? null : await guard.finish(prepared, await callY
 
 ```bash
 cd python && python3 -m unittest tests.test_proxy
-cd typescript && npm test
+cd typescript && npm install && npm test
 ```
 
 `python/tests/live_check.py` runs the proxy against the real EU Mode API with a fake model, so no model key is needed.
