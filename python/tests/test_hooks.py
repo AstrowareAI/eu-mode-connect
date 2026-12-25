@@ -213,6 +213,18 @@ class AfterTool(Base):
         code, out, _ = self.post("PRIVACY_DOWN " + self.INJECTED)                          # the input guard still stops
         self.assertIn("withheld this tool result (input_guard)", json.loads(out)["hookSpecificOutput"]["updatedToolOutput"])
 
+    def test_a_key_set_to_hold_on_personal_data_is_obeyed(self):
+        code, out, _ = self.post("PRIVACY_HOLD Anna's address")
+        self.assertIn("withheld this tool result (privacy)", json.loads(out)["hookSpecificOutput"]["updatedToolOutput"])
+
+    def test_stop_switch_answer_stops(self):
+        from astroware_eu_mode.client import Answer
+        stopped = Answer(decision="block", checked="action", mode="stopped", checks=[])
+        self.assertIs(hooks._without_privacy(stopped), stopped)
+        self.assertEqual(hooks.verdict(stopped, Settings())[0], "block")
+        priv_block = Answer(decision="block", checked="action", checks=[{"check": "action", "decision": "allow"}, {"check": "privacy", "decision": "block"}])
+        self.assertEqual(hooks._without_privacy(priv_block).decision, "block")
+
     def test_long_result_parts_are_checked_at_the_same_time(self):
         self.eu.delay = 0.5
         t = time.monotonic()

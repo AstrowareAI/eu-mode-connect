@@ -146,9 +146,9 @@ eu-mode-hook config claude-code
 
 - In shadow mode EU Mode allows every call and result it could check, so the hooks stay silent. The console's shadow report shows what would have been stopped.
 - To judge a call, Auto Mode needs to know what the person asked. The hook keeps the person's last 3 prompts and the session's last 12 tool calls with their results (cut to 8,000 characters each) in plain text in `~/.eu-mode/hooks`, readable only by you, deleted after 24 hours. That includes anything a tool printed, such as a secret read from a file. The agent's own history already holds the same text. With `EU_MODE_HOOK_STATE=off` nothing is kept, and each call is judged without the person's words.
-- Each agent session gets its own file. An agent that sends no session id gets one file per conversation transcript or project folder.
-- Hooks cannot change the prompt the model reads, so personal data masking needs EU Mode Local (the proxy above). In the hooks, the privacy check never stops a call or hides a result.
-- A long tool result is checked in parts, 4 at a time. A result too long to check within the budget is withheld, never let through unchecked.
+- Each agent session gets its own file. An agent that sends no session id gets one file per conversation transcript or project folder, and one shared file if it sends neither.
+- Hooks cannot change the prompt the model reads, so personal data masking needs EU Mode Local (the proxy above). In the hooks, a result EU Mode would mask passes unchanged, and a privacy check that could not run stops nothing. If your key is set to hold on personal data, the hooks hold.
+- A long tool result is checked in parts, 4 at a time. A result too long to check within the budget is withheld, never let through unchecked. Checks still running when the budget ends may still be billed.
 - A typo in the agent or event name in your settings holds every call, with the reason, instead of letting calls run unchecked.
 - Python 3.10 or later. Each check is billed on your EU Mode key as usual (input tokens).
 

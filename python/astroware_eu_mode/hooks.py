@@ -434,12 +434,18 @@ class _Recorder:
             raise
 
 
+PRIVACY_PASS = ("allow", "mask", "report", "unavailable")      # privacy answers a hook lets pass: it cannot mask, and "unavailable" is no find
+
+
 def _without_privacy(answer: Answer) -> Answer:
-    """The answer with the privacy check left out of the decision. A hook cannot mask what the agent sends on (see EU Mode Local for that),
-    so a mask, or a privacy check that could not run (very long text), must not stop the call or hide the result."""
+    """The answer without the privacy check's mask or failure in the decision. A hook cannot mask what the agent sends on (see EU Mode Local
+    for that), and a privacy check that could not run (very long text) found nothing, so neither may stop the call or hide the result.
+    A key set to hold or block on personal data (privacy "escalate" or "block") is still obeyed, and so is a stop with no checks (the stop
+    switch)."""
     checks = [c for c in answer.checks if isinstance(c, dict)]
+    privacy = [c for c in checks if c.get("check") == "privacy"]
     others = [c for c in checks if c.get("check") != "privacy"]
-    if answer.decision in ("allow", "mask") or len(others) == len(checks):
+    if answer.decision in ("allow", "mask") or not privacy or any(c.get("decision") not in PRIVACY_PASS for c in privacy):
         return answer
     if all(c.get("decision") in ("allow", "mask") for c in others):
         return dataclasses.replace(answer, decision="allow", checks=others)

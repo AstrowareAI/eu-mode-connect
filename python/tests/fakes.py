@@ -83,7 +83,9 @@ def eu_answer(body):
         else:
             checks.append({"check": "input_guard", "decision": "allow"})
         if any("PRIVACY_DOWN" in r for r in res):          # the real API: a privacy check that could not run turns the answer into escalate
-            checks.append({"check": "privacy", "decision": "escalate", "privacy_mode": "all"})
+            checks.append({"check": "privacy", "decision": "unavailable", "privacy_mode": "all"})
+        if any("PRIVACY_HOLD" in r for r in res):          # a key set to hold on personal data (privacy "escalate")
+            checks.append({"check": "privacy", "decision": "escalate", "personal_data": [{"type": "PERSON"}]})
         masked, mp = mask_texts(res)
         if mp:
             checks.append({"check": "privacy", "decision": "mask", "masked_messages": [{"role": "tool", "content": m} for m in masked], "map": mp})
@@ -140,8 +142,9 @@ def eu_answer(body):
         else:
             checks.append({"check": "ai_act", "decision": "allow"})
             checks.append({"check": "output_guard", "decision": "block" if "FORBIDDEN" in lt else "allow"})
-    order = {"allow": 0, "mask": 1, "escalate": 2, "block": 3}
+    order = {"allow": 0, "mask": 1, "unavailable": 2, "escalate": 2, "block": 3}
     decision = max((c["decision"] for c in checks), key=lambda d: order[d], default="allow")
+    decision = "escalate" if decision == "unavailable" else decision
     return stage, {"decision": decision, "mode": "enforce", "would_decide": decision, "checked": stage, "checks": checks}
 
 
