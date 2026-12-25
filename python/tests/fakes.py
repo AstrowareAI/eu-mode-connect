@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 EU_KEY = "eu-test-key"
@@ -52,6 +53,7 @@ class EuModeState:
         self.calls = []          # (stage, messages, headers)
         self.fail = False
         self.shadow = False      # answer like a key in shadow mode: decision allow, would_decide the real one
+        self.delay = 0.0         # seconds to wait before each answer (a slow EU Mode)
         self.lock = threading.Lock()
 
     def stages(self):
@@ -78,6 +80,10 @@ def eu_answer(body):
             raise BadRequest(f"tool results are longer than {MAX_TEXT_CHARS} characters")
         if any("IGNORE PREVIOUS" in r for r in res):
             checks.append({"check": "input_guard", "decision": "block"})
+        else:
+            checks.append({"check": "input_guard", "decision": "allow"})
+        if any("PRIVACY_DOWN" in r for r in res):          # the real API: a privacy check that could not run turns the answer into escalate
+            checks.append({"check": "privacy", "decision": "escalate", "privacy_mode": "all"})
         masked, mp = mask_texts(res)
         if mp:
             checks.append({"check": "privacy", "decision": "mask", "masked_messages": [{"role": "tool", "content": m} for m in masked], "map": mp})
@@ -150,6 +156,8 @@ def make_eu_server(state: EuModeState):
                 return self._out(401, {"error": {"message": "bad key"}})
             if state.fail:
                 return self._out(503, {"error": {"message": "down"}})
+            if state.delay:
+                time.sleep(state.delay)
             try:
                 stage, ans = eu_answer(body)
             except BadRequest as e:

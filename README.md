@@ -121,13 +121,15 @@ eu-mode-hook config claude-code
 
 `eu-mode-hook config <agent>` prints the settings and says which file they go in. Agents: `codex`, `grok-build` (was Cursor), `copilot`, `gemini`.
 
-| Agent | Stops a tool call | Hands a held call to the person | Withholds a flagged result | Status |
-|---|---|---|---|---|
-| Claude Code | yes | yes, with `EU_MODE_ON_ESCALATE=ask` | yes | tested with Claude Code |
-| Codex | yes | no, it stops the call | yes | built to Codex's hook docs, not yet tested with Codex |
-| Grok Build (was Cursor) | yes | no, it stops the call | no: a warning goes next to the result | built to the docs, not yet tested |
-| GitHub Copilot | yes | yes, in the interactive CLI | yes | built to the docs, not yet tested |
-| Gemini CLI | yes | no, it stops the call | yes | built to the docs, not yet tested |
+| Agent | Stops a tool call | Hands a held call to the person | Withholds a flagged result | If the hook cannot start at all | Status |
+|---|---|---|---|---|---|
+| Claude Code | yes | yes, with `EU_MODE_ON_ESCALATE=ask` | yes | the call is held (`onFailure: block` in the settings) | tested with Claude Code |
+| Codex | yes | no, it stops the call | yes | the call runs | built to Codex's hook docs, not yet tested with Codex |
+| Grok Build (was Cursor) | yes | no, it stops the call | no: a warning goes next to the result | the call is held (`failClosed` in the settings) | built to the docs, not yet tested |
+| GitHub Copilot | yes | yes, in the interactive CLI | yes | the call is held | built to the docs, not yet tested |
+| Gemini CLI | yes | no, it stops the call | yes | the call runs | built to the docs, not yet tested |
+
+"Cannot start at all" means Python or the hook file is missing. Once the hook runs, it always answers in time by itself (see `EU_MODE_HOOK_BUDGET`) and holds what it could not check, on every agent.
 
 ### Hook settings
 
@@ -137,14 +139,17 @@ eu-mode-hook config claude-code
 | `EU_MODE_ON_ERROR` | `block` | a call or result that could not be checked: `block` holds it, `allow` lets it through |
 | `EU_MODE_HOOK_STATE` | `~/.eu-mode/hooks` | where the hook keeps each session's context; `off` keeps nothing |
 | `EU_MODE_HOOK_TIMEOUT` | `20` | seconds to wait for one check |
+| `EU_MODE_HOOK_BUDGET` | `60` | seconds for the whole hook call; what is not checked by then is held. Keep it below the timeout in the agent's settings (90 in the printed settings), because past that some agents let the call run |
 | `EU_MODE_API_KEY_FILE` | `~/.eu-mode/key` | a file holding the key, read when `EU_MODE_API_KEY` is not set |
 
 ### Good to know
 
-- In shadow mode the hooks stay silent. The console's shadow report shows what would have been stopped.
-- To judge a call, Auto Mode needs to know what the person asked. The hook keeps the person's last 3 prompts and the session's last 12 tool calls (results cut to 8,000 characters) in `~/.eu-mode/hooks`, readable only by you, deleted after 24 hours. The agent's own history already holds the same text. With `EU_MODE_HOOK_STATE=off` nothing is kept, and each call is judged without the person's words.
-- Hooks cannot change the prompt the model reads, so personal data masking needs EU Mode Local (the proxy above). A tool result EU Mode would mask passes through the hooks unchanged.
-- A crashed or timed out hook holds the call: the Claude Code settings set `onFailure` to `block`, the Grok Build settings set `failClosed`, and Copilot holds the call by itself.
+- In shadow mode EU Mode allows every call and result it could check, so the hooks stay silent. The console's shadow report shows what would have been stopped.
+- To judge a call, Auto Mode needs to know what the person asked. The hook keeps the person's last 3 prompts and the session's last 12 tool calls with their results (cut to 8,000 characters each) in plain text in `~/.eu-mode/hooks`, readable only by you, deleted after 24 hours. That includes anything a tool printed, such as a secret read from a file. The agent's own history already holds the same text. With `EU_MODE_HOOK_STATE=off` nothing is kept, and each call is judged without the person's words.
+- Each agent session gets its own file. An agent that sends no session id gets one file per conversation transcript or project folder.
+- Hooks cannot change the prompt the model reads, so personal data masking needs EU Mode Local (the proxy above). In the hooks, the privacy check never stops a call or hides a result.
+- A long tool result is checked in parts, 4 at a time. A result too long to check within the budget is withheld, never let through unchecked.
+- A typo in the agent or event name in your settings holds every call, with the reason, instead of letting calls run unchecked.
 - Python 3.10 or later. Each check is billed on your EU Mode key as usual (input tokens).
 
 ## The core, in your own code

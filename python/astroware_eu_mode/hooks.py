@@ -13,17 +13,19 @@ size) sits in ~/.eu-mode/hooks, readable by this user only, and is deleted after
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import logging
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
 from .client import Answer, CheckError, EuMode
 from .guard import (ARG_CUT, EARLIER_ARG_CHARS, MAX_CALL_CHARS, TOOL_RESULT_CHARS, USER_CUT, Guard, Settings, _fit, _plain_call, _size,
-                    cut, text_of)
+                    cut, split_text, text_of)
 
 AGENTS = ("claude-code", "codex", "grok-build", "copilot", "gemini")
 ALIASES = {"cursor": "grok-build", "claude": "claude-code", "gemini-cli": "gemini", "copilot-cli": "copilot"}
@@ -39,6 +41,9 @@ PERSON_CHARS = 8_000                            # each one cut to this
 STEPS_KEPT = 12                                 # the session's last tool calls kept, each with its result cut to TOOL_RESULT_CHARS
 STATE_TTL_S = 24 * 3600
 CHECK_TIMEOUT_S = 20.0
+PARALLEL_CHECKS = 4                             # a long tool result's parts are checked this many at a time
+BUDGET_S = 60.0                                 # the whole hook call answers within this, holding what it could not check, so the agent's own
+                                                # timeout (90 s in the printed settings) is never reached: past that, some agents let the call run
 BLOCK = 2                                       # exit code: every one of these agents stops the tool call on exit 2, with stderr as the reason
 NOTICE = {
     "block": "EU Mode stopped this tool call ({why}).",
@@ -169,9 +174,9 @@ class State:
 
     def _prune(self) -> None:
         now = time.time()
-        for p in self.dir.glob("*.json"):
+        for p in [*self.dir.glob("*.json"), *self.dir.glob("*.tmp")]:
             try:
-                if now - p.stat().st_mtime > STATE_TTL_S:
+                if now - p.stat().st_mtime > (STATE_TTL_S if p.suffix == ".json" else 3600):
                     p.unlink()
             except OSError:
                 pass
@@ -302,7 +307,7 @@ class Hook:
         if self.client is None:
             return None, self.client_error
         try:
-            return self.client.check(messages), ""
+            return _without_privacy(self.client.check(messages)), ""
         except CheckError as e:
             return None, str(e)
 
@@ -344,24 +349,51 @@ class Hook:
             if self.client is None:
                 what, why = verdict(None, self.settings, self.client_error)
             else:
-                rec = _Recorder(self.client)
-                guard = Guard(rec, self.settings)
-                answers: list = []
-                try:
-                    _, stop = guard._batches("tool_result", [(0, "tool", text, call_id or "call_1")], answers)
-                except CheckError as e:
-                    stop, answers = None, [("tool_result", None)]
-                    what, why = verdict(None, self.settings, str(e))
-                if stop is not None:
-                    what = {"block": "block", "escalate": "escalate", "error": "error"}[stop.decision]
-                    answer = next((a for _, a in reversed(answers) if a is not None), None)
-                    why = _why(answer) if stop.decision != "error" else (rec.error or "EU Mode did not answer")
+                what, why = self._check_result(text, call_id or "call_1")
         self.state.add_result(call_id, tool, args, text)
         self.state.save()
         if what == "allow":
             return 0, "", ""
         notice = NOTICE["result_error" if what == "error" else "flag"].format(why=why)
         return self._post_output(raw, tool, notice, NOTICE["flag_kept"].format(why=why) if what != "error" else notice)
+
+    def _check_result(self, text: str, call_id: str) -> tuple[str, str]:
+        """The input guard over one tool result: parts of at most MAX_CALL_CHARS, PARALLEL_CHECKS at a time, so a long result still fits
+        the time budget. ("allow", "") or (block | escalate | error, why)."""
+        parts = split_text(text, MAX_CALL_CHARS)
+        found: list = [None] * len(parts)
+        flagged = threading.Event()
+        gate = threading.Semaphore(PARALLEL_CHECKS)
+
+        def one(i: int, part: str) -> None:
+            with gate:
+                if flagged.is_set():
+                    return
+                rec, answers = _Recorder(self.client), []
+                try:
+                    _, stop = Guard(rec, self.settings)._batches("tool_result", [(0, "tool", part, call_id)], answers)
+                except CheckError as e:
+                    found[i] = ("error", str(e))
+                    return
+                if stop is None:
+                    return
+                if stop.decision == "error":
+                    found[i] = ("error", rec.error or "EU Mode did not answer")
+                    return
+                answer = next((a for _, a in reversed(answers) if a is not None), None)
+                found[i] = (stop.decision, _why(answer))
+                flagged.set()
+
+        workers = [threading.Thread(target=one, args=(i, part), daemon=True) for i, part in enumerate(parts)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+        for kind in ("block", "escalate", "error"):
+            hit = next((f for f in found if f and f[0] == kind), None)
+            if hit:
+                return hit
+        return "allow", ""
 
     # ---------------------------------------------------------------- each agent's words
     def _ask_output(self, reason: str) -> dict:
@@ -396,10 +428,22 @@ class _Recorder:
 
     def check(self, messages: list) -> Answer:
         try:
-            return self.client.check(messages)
+            return _without_privacy(self.client.check(messages))
         except CheckError as e:
             self.error = str(e)
             raise
+
+
+def _without_privacy(answer: Answer) -> Answer:
+    """The answer with the privacy check left out of the decision. A hook cannot mask what the agent sends on (see EU Mode Local for that),
+    so a mask, or a privacy check that could not run (very long text), must not stop the call or hide the result."""
+    checks = [c for c in answer.checks if isinstance(c, dict)]
+    others = [c for c in checks if c.get("check") != "privacy"]
+    if answer.decision in ("allow", "mask") or len(others) == len(checks):
+        return answer
+    if all(c.get("decision") in ("allow", "mask") for c in others):
+        return dataclasses.replace(answer, decision="allow", checks=others)
+    return answer
 
 
 def replace_output(raw, notice: str):
@@ -472,6 +516,14 @@ def _settings() -> Settings:
     return Settings(on_escalate=esc if esc in ("block", "ask", "allow") else "block", on_error=err if err in ("block", "allow") else "block")
 
 
+def _number(name: str, default: float) -> float:
+    try:
+        v = float(os.environ.get(name) or default)
+        return v if v > 0 else default
+    except ValueError:
+        return default
+
+
 def _client() -> tuple[EuMode | None, str]:
     key = os.environ.get("EU_MODE_API_KEY") or os.environ.get("HALOGUARD_API_KEY") or ""
     if not key:
@@ -482,34 +534,80 @@ def _client() -> tuple[EuMode | None, str]:
             key = ""
     if not key:
         return None, "no EU Mode key: set EU_MODE_API_KEY or put the key in ~/.eu-mode/key"
-    try:
-        timeout = float(os.environ.get("EU_MODE_HOOK_TIMEOUT") or CHECK_TIMEOUT_S)
-    except ValueError:
-        timeout = CHECK_TIMEOUT_S
-    return EuMode(api_key=key, timeout=timeout), ""
+    return EuMode(api_key=key, timeout=_number("EU_MODE_HOOK_TIMEOUT", CHECK_TIMEOUT_S)), ""                 # the budget is kept by run()
+
+
+def _clean(value):
+    """The payload with any lone surrogate (broken text an agent may pass through) replaced, so the check can be sent at all."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+            return value
+        except UnicodeEncodeError:
+            return value.encode("utf-8", "replace").decode("utf-8")
+    if isinstance(value, list):
+        return [_clean(v) for v in value]
+    if isinstance(value, dict):
+        return {_clean(k): _clean(v) for k, v in value.items()}
+    return value
+
+
+def _session(payload: dict) -> str:
+    """The agent's session id; without one, the conversation's transcript or the project folder, so two projects never share context."""
+    sid = _first(payload, "session_id", "conversation_id", "sessionId", "conversationId")
+    if sid:
+        return str(sid)
+    for k in ("transcript_path", "transcriptPath", "cwd"):
+        if isinstance(payload.get(k), str) and payload[k]:
+            return f"{k}:{payload[k]}"
+    return "default"
 
 
 def run(agent: str, event: str | None, stdin_text: str) -> tuple[int, str, str]:
-    """One hook call: (exit code, stdout, stderr)."""
+    """One hook call: (exit code, stdout, stderr). Answers within EU_MODE_HOOK_BUDGET seconds whatever happens."""
+    settings = _settings()
+    if event is not None and event not in EVENTS:
+        return BLOCK, "", f"eu-mode-hook: unknown event {event!r}; one of: {', '.join(EVENTS)}. Nothing was checked, so the call was held."
     try:
         payload = json.loads(stdin_text or "{}")
     except ValueError:
         payload = {}
-    if not isinstance(payload, dict):
-        payload = {}
+    payload = _clean(payload) if isinstance(payload, dict) else {}
     kind = event_kind(event, payload)
-    settings = _settings()
     if kind is None:
         return 0, "", ""
-    session = str(_first(payload, "session_id", "conversation_id", "sessionId") or "default")
+    budget = _number("EU_MODE_HOOK_BUDGET", BUDGET_S)
+
+    def held(why: str) -> tuple[int, str, str]:
+        if kind == "pre-tool" and settings.on_error != "allow":
+            return BLOCK, "", NOTICE["error"].format(why=why)
+        if kind == "post-tool" and settings.on_error != "allow" and result_text(tool_result(payload)).strip():
+            notice = NOTICE["result_error"].format(why=why)
+            return hook._post_output(tool_result(payload), "", notice, notice)
+        return 0, "", ""
+
     try:
         client, err = _client()
-        hook = Hook(agent, client, settings, State(agent, session), err)
-        return {"prompt": hook.prompt, "pre-tool": hook.pre_tool, "post-tool": hook.post_tool}[kind](payload)
+        hook = Hook(agent, client, settings, State(agent, _session(payload)), err)
     except Exception as e:                                                       # noqa: BLE001  never let a crash read as an allow
-        if kind == "pre-tool" and settings.on_error != "allow":
-            return BLOCK, "", NOTICE["error"].format(why=f"the hook failed: {type(e).__name__}")
-        return 0, "", ""
+        hook = Hook(agent, None, settings, State(agent, "default", "off"), "")
+        return held(f"the hook failed: {type(e).__name__}")
+    done: dict = {}
+
+    def work() -> None:
+        try:
+            done["r"] = {"prompt": hook.prompt, "pre-tool": hook.pre_tool, "post-tool": hook.post_tool}[kind](payload)
+        except Exception as e:                                                   # noqa: BLE001
+            done["e"] = e
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(budget)
+    if "r" in done:
+        return done["r"]
+    if "e" in done:
+        return held(f"the hook failed: {type(done['e']).__name__}")
+    return held(f"no answer within {budget:g} seconds")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -532,8 +630,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     agent = ALIASES.get(argv[0], argv[0])
     if agent not in AGENTS:
-        sys.stderr.write(usage)
-        return 1
+        sys.stderr.write(f"eu-mode-hook: unknown agent {argv[0]!r}. Nothing was checked, so the call was held.\n" + usage)
+        return BLOCK                                                             # settings with a typo must not let every call run unchecked
     code, out, err = run(agent, argv[1] if len(argv) > 1 else None, sys.stdin.read())
     if out:
         sys.stdout.write(out)

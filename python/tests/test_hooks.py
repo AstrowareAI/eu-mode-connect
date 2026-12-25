@@ -207,6 +207,24 @@ class AfterTool(Base):
         self.assertGreaterEqual(len(self.eu.calls), 2)
         self.assertTrue(all(len(m["content"]) <= PIECE_CHARS for _, msgs, _ in self.eu.calls for m in msgs))
 
+    def test_privacy_never_stops_a_hook(self):
+        self.assertEqual(self.post("PRIVACY_DOWN build log"), (0, "", ""))                 # privacy could not run: hooks cannot mask anyway
+        self.assertEqual(self.post("Anna Schmidt called about the order"), (0, "", ""))    # privacy would mask: passes unchanged
+        code, out, _ = self.post("PRIVACY_DOWN " + self.INJECTED)                          # the input guard still stops
+        self.assertIn("withheld this tool result (input_guard)", json.loads(out)["hookSpecificOutput"]["updatedToolOutput"])
+
+    def test_long_result_parts_are_checked_at_the_same_time(self):
+        self.eu.delay = 0.5
+        t = time.monotonic()
+        self.assertEqual(self.post("word " * 100_000), (0, "", ""))                        # 500,000 characters: 5 parts
+        took = time.monotonic() - t
+        self.assertGreaterEqual(len(self.eu.calls), 5)
+        self.assertLess(took, 0.5 * len(self.eu.calls) * 0.8)                              # faster than one after another
+
+    def test_one_flagged_part_withholds_the_whole_result(self):
+        _, out, _ = self.post("word " * 60_000 + self.INJECTED + " word" * 30_000)
+        self.assertIn("withheld", json.loads(out)["hookSpecificOutput"]["updatedToolOutput"])
+
     def test_no_answer_withholds_unless_set_to_allow(self):
         self.eu.fail = True
         o = json.loads(self.post("text")[1])
@@ -270,6 +288,72 @@ class Parallel(Base):
         self.assertEqual(hooks.result_text(raw), "Team sync moved to 3pm.\n")
 
 
+class Budget(Base):
+    """Tester N1, N3, N4, N6, N7: the whole call answers in time, typos hold the call, broken text and missing session ids are handled."""
+
+    def call(self, agent, event, payload, **env):
+        # slow cases keep no state: their worker thread runs on after the budget and would write into a folder the test is deleting;
+        # the request timeout is set above the budget so the budget, not the request, is what runs out
+        slow = {"EU_MODE_HOOK_STATE": "off", "EU_MODE_HOOK_TIMEOUT": "10"} if self.eu.delay else {}
+        e = {"EU_MODE_API_KEY": fakes.EU_KEY, "EU_MODE_URL": self.url, "EU_MODE_HOOK_STATE": self.state_dir, **slow, **env}
+        old = {k: os.environ.get(k) for k in e}
+        os.environ.update(e)
+        try:
+            t = time.monotonic()
+            out = hooks.run(agent, event, json.dumps(payload))
+            return out, time.monotonic() - t
+        finally:
+            for k, v in old.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+    def test_slow_eu_mode_holds_the_call_within_the_budget(self):
+        self.eu.delay = 3
+        (code, out, err), took = self.call("claude-code", "pre-tool", {"session_id": "s", "tool_name": "Bash", "tool_input": {}},
+                                           EU_MODE_HOOK_BUDGET="0.5")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("no answer within 0.5 seconds", err)
+        self.assertLess(took, 2)
+
+    def test_slow_result_check_withholds_the_result_within_the_budget(self):
+        self.eu.delay = 3
+        for agent, read in (("claude-code", lambda o: o["hookSpecificOutput"]["updatedToolOutput"]), ("codex", lambda o: o["reason"]),
+                            ("gemini", lambda o: o["reason"]), ("copilot", lambda o: o["modifiedResult"]["textResultForLlm"]),
+                            ("grok-build", lambda o: o["additional_context"])):
+            (code, out, _), took = self.call(agent, "post-tool", {"session_id": "s", "tool_name": "Read", "tool_response": "x" * 100},
+                                             EU_MODE_HOOK_BUDGET="0.5")
+            self.assertEqual(code, 0, agent)
+            self.assertIn("could not be checked (no answer within 0.5 seconds), so it was withheld", read(json.loads(out)), agent)
+            self.assertLess(took, 2, agent)
+
+    def test_slow_eu_mode_can_be_let_through(self):
+        self.eu.delay = 3
+        (code, out, err), _ = self.call("claude-code", "pre-tool", {"tool_name": "Bash"}, EU_MODE_HOOK_BUDGET="0.5", EU_MODE_ON_ERROR="allow")
+        self.assertEqual((code, out, err), (0, "", ""))
+
+    def test_unknown_event_name_holds_the_call(self):
+        (code, _, err), _ = self.call("claude-code", "pre_tool", {"tool_name": "Bash"})
+        self.assertEqual(code, 2)
+        self.assertIn("unknown event 'pre_tool'", err)
+
+    def test_lone_surrogate_is_checked_not_held(self):
+        raw = '{"session_id": "s", "tool_name": "Bash", "tool_input": {"command": "echo \\ud800 ok"}}'
+        e = {"EU_MODE_API_KEY": fakes.EU_KEY, "EU_MODE_URL": self.url, "EU_MODE_HOOK_STATE": self.state_dir}
+        old = {k: os.environ.get(k) for k in e}
+        os.environ.update(e)
+        try:
+            self.assertEqual(hooks.run("claude-code", "pre-tool", raw), (0, "", ""))
+        finally:
+            for k, v in old.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        self.assertEqual(self.eu.stages(), ["action"])
+
+    def test_no_session_id_keeps_projects_apart(self):
+        self.call("copilot", "prompt", {"cwd": "/work/a", "prompt": "words for project a"})
+        self.call("copilot", "prompt", {"cwd": "/work/b", "prompt": "words for project b"})
+        self.assertEqual(hooks.State("copilot", "cwd:/work/a", self.state_dir).person(), ["words for project a"])
+        self.assertEqual(hooks.State("copilot", "cwd:/work/b", self.state_dir).person(), ["words for project b"])
+
+
 class Command(Base):
     def run_cli(self, args, payload, **env):
         e = {**os.environ, "EU_MODE_API_KEY": fakes.EU_KEY, "EU_MODE_URL": self.url, "EU_MODE_HOOK_STATE": self.state_dir, **env}
@@ -288,6 +372,13 @@ class Command(Base):
         r = self.run_cli(["gemini", "pre-tool"], {"tool_name": "x"}, EU_MODE_URL="http://127.0.0.1:9/v1")
         self.assertEqual(r.returncode, 2)
         self.assertIn("could not be checked (EU Mode did not answer", r.stderr)
+
+    def test_unknown_agent_holds_the_call(self):
+        r = self.run_cli(["claude"], {"tool_name": "x"})
+        self.assertEqual(r.returncode, 0 if "claude" in hooks.ALIASES else 2)
+        r = self.run_cli(["claud-code", "pre-tool"], {"tool_name": "x"})
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("unknown agent 'claud-code'", r.stderr)
 
     def test_unknown_event_is_ignored(self):
         r = self.run_cli(["claude-code"], {"hook_event_name": "Notification"})
