@@ -51,6 +51,7 @@ class EuModeState:
     def __init__(self):
         self.calls = []          # (stage, messages, headers)
         self.fail = False
+        self.shadow = False      # answer like a key in shadow mode: decision allow, would_decide the real one
         self.lock = threading.Lock()
 
     def stages(self):
@@ -157,6 +158,8 @@ def make_eu_server(state: EuModeState):
                 return self._out(400, {"error": {"message": str(e)}})
             with state.lock:
                 state.calls.append((stage, body.get("messages"), dict(self.headers)))
+            if state.shadow:
+                ans = {**ans, "mode": "shadow", "would_decide": ans["decision"], "decision": "allow"}
             self._out(200, {"choices": [{"message": {"role": "assistant", "content": json.dumps(ans)}}]})
 
         def _out(self, code, obj):

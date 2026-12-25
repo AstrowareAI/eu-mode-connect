@@ -14,6 +14,7 @@ This repository holds:
 |---|---|---|
 | `python/` | EU Mode Local, a proxy you run next to your agent, and the Python core it is built on | slice 1 |
 | `typescript/` | The same core for JavaScript and TypeScript agents | slice 1 |
+| `python/astroware_eu_mode/hooks.py`, `hooks/`, `.claude-plugin/` | EU Mode for coding agents: tool hooks for Claude Code (also a plugin), Codex, Grok Build, GitHub Copilot and Gemini CLI | slice 2 |
 
 No dependencies: the Python part uses the standard library only; the TypeScript part uses the platform's `fetch`.
 
@@ -87,6 +88,65 @@ Shadow mode, enforce mode and which checks run are set per key in the console. T
 - If EU Mode is busy or your key's rate limit is reached, a check is tried again twice after a short wait before the step is held.
 - Each check is billed on your EU Mode key as usual (input tokens).
 
+## EU Mode for coding agents (hooks)
+
+Before a coding agent runs a tool, Auto Mode checks the call. After the tool runs, the input guard checks what came back for instructions hidden in it.
+
+| When | Check | If it finds something |
+|---|---|---|
+| The agent is about to run a tool | Auto Mode, which reads the call with the person's last prompts and the session's last tool calls and results | the call is stopped and the agent is told why |
+| A tool returned a result | input guard | the result is withheld and the agent reads a short notice instead (see the table below for each agent) |
+
+When EU Mode allows a call, the hook stays silent: the agent's own permission prompts work exactly as before. The hook never approves a call on the agent's behalf.
+
+Your EU Mode key: `export EU_MODE_API_KEY=...` where the agent runs, or put the key alone in `~/.eu-mode/key`.
+
+### Claude Code
+
+Try it for one session, from a copy of this repository:
+
+```bash
+git clone https://github.com/AstrowareAI/eu-mode-connect
+claude --plugin-dir eu-mode-connect
+```
+
+For every session, install the package and paste its settings into `~/.claude/settings.json` (or `.claude/settings.json` for one project):
+
+```bash
+pip install "git+https://github.com/AstrowareAI/eu-mode-connect#subdirectory=python"
+eu-mode-hook config claude-code
+```
+
+### Other agents
+
+`eu-mode-hook config <agent>` prints the settings and says which file they go in. Agents: `codex`, `grok-build` (was Cursor), `copilot`, `gemini`.
+
+| Agent | Stops a tool call | Hands a held call to the person | Withholds a flagged result | Status |
+|---|---|---|---|---|
+| Claude Code | yes | yes, with `EU_MODE_ON_ESCALATE=ask` | yes | tested with Claude Code |
+| Codex | yes | no, it stops the call | yes | built to Codex's hook docs, not yet tested with Codex |
+| Grok Build (was Cursor) | yes | no, it stops the call | no: a warning goes next to the result | built to the docs, not yet tested |
+| GitHub Copilot | yes | yes, in the interactive CLI | yes | built to the docs, not yet tested |
+| Gemini CLI | yes | no, it stops the call | yes | built to the docs, not yet tested |
+
+### Hook settings
+
+| Environment | Default | What it does |
+|---|---|---|
+| `EU_MODE_ON_ESCALATE` | `block` | a held call: `block` stops it, `ask` hands it to the person where the agent can, `allow` lets it run |
+| `EU_MODE_ON_ERROR` | `block` | a call or result that could not be checked: `block` holds it, `allow` lets it through |
+| `EU_MODE_HOOK_STATE` | `~/.eu-mode/hooks` | where the hook keeps each session's context; `off` keeps nothing |
+| `EU_MODE_HOOK_TIMEOUT` | `20` | seconds to wait for one check |
+| `EU_MODE_API_KEY_FILE` | `~/.eu-mode/key` | a file holding the key, read when `EU_MODE_API_KEY` is not set |
+
+### Good to know
+
+- In shadow mode the hooks stay silent. The console's shadow report shows what would have been stopped.
+- To judge a call, Auto Mode needs to know what the person asked. The hook keeps the person's last 3 prompts and the session's last 12 tool calls (results cut to 8,000 characters) in `~/.eu-mode/hooks`, readable only by you, deleted after 24 hours. The agent's own history already holds the same text. With `EU_MODE_HOOK_STATE=off` nothing is kept, and each call is judged without the person's words.
+- Hooks cannot change the prompt the model reads, so personal data masking needs EU Mode Local (the proxy above). A tool result EU Mode would mask passes through the hooks unchanged.
+- A crashed or timed out hook holds the call: the Claude Code settings set `onFailure` to `block`, the Grok Build settings set `failClosed`, and Copilot holds the call by itself.
+- Python 3.10 or later. Each check is billed on your EU Mode key as usual (input tokens).
+
 ## The core, in your own code
 
 Python:
@@ -123,7 +183,7 @@ const finished = prepared.stop ? null : await guard.finish(prepared, await callY
 ## Tests
 
 ```bash
-cd python && python3 -m unittest tests.test_proxy
+cd python && python3 -m unittest tests.test_proxy tests.test_hooks
 cd typescript && npm install && npm test
 ```
 

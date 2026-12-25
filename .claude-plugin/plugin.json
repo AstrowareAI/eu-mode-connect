@@ -1,0 +1,9 @@
+{
+  "name": "eu-mode",
+  "version": "0.2.0",
+  "description": "EU Mode for Claude Code: Auto Mode checks each tool call before it runs, and the input guard checks each tool result for hidden instructions.",
+  "author": {"name": "Astroware", "url": "https://astroware.ai"},
+  "homepage": "https://github.com/AstrowareAI/eu-mode-connect",
+  "repository": "https://github.com/AstrowareAI/eu-mode-connect",
+  "license": "Apache-2.0"
+}

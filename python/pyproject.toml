@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "astroware-eu-mode"
-version = "0.1.1"
+version = "0.2.0"
 description = "Check every step of an AI agent with EU Mode (AI Act, personal data, prompt injection, risky tool calls). Your model key stays with you."
 readme = "README.md"
 license = "Apache-2.0"
@@ -13,6 +13,7 @@ dependencies = []
 
 [project.scripts]
 eu-mode-local = "astroware_eu_mode.proxy:main"
+eu-mode-hook = "astroware_eu_mode.hooks:main"
 
 [tool.setuptools]
 packages = ["astroware_eu_mode"]
